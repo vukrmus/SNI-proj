@@ -1,0 +1,9 @@
+{
+  "name": "secure-vault-tests",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Dev tooling for Secure Vault end-to-end tests",
+  "devDependencies": {
+    "otplib": "^12.0.1"
+  }
+}
