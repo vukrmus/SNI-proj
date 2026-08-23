@@ -20,6 +20,14 @@ const router = Router();
 
 const HEX64 = /^[0-9a-f]{64}$/;
 
+const OIDC_STATE_COOKIE = 'oidc_state';
+const OIDC_STATE_COOKIE_OPTS = {
+  httpOnly: true,
+  secure: config.cookieSecure,
+  sameSite: 'strict' as const,
+  path: '/api/auth/oidc/callback',
+};
+
 router.get('/login', async (_req, res) => {
   const state = randomToken(24);
   const nonce = randomToken(16);
@@ -31,6 +39,7 @@ router.get('/login', async (_req, res) => {
     300,
     JSON.stringify({ codeVerifier: pkce.verifier, nonce, redirectUri })
   );
+  res.cookie(OIDC_STATE_COOKIE, state, { ...OIDC_STATE_COOKIE_OPTS, maxAge: 300_000 });
   await addAudit('oidc.login.started', { ip: _req.ip });
 
   res.redirect(
@@ -41,8 +50,15 @@ router.get('/login', async (_req, res) => {
 
 router.get('/callback', async (req, res) => {
   const { code, state } = req.query as { code?: string; state?: string };
+  const cookieState = (req.cookies as { oidc_state?: string } | undefined)?.oidc_state;
+  res.clearCookie(OIDC_STATE_COOKIE, OIDC_STATE_COOKIE_OPTS);
   if (!code || !state) {
     res.status(400).json({ error: 'missing_oidc_params' });
+    return;
+  }
+  if (!cookieState || cookieState !== state) {
+    await addAudit('oidc.login.failed', { ip: req.ip, details: { reason: 'state_mismatch' } });
+    res.status(400).json({ error: 'invalid_state' });
     return;
   }
 

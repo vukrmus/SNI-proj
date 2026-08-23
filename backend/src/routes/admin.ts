@@ -187,4 +187,41 @@ router.get('/audit', async (req, res) => {
   });
 });
 
+router.get('/audit/verify', async (req, res) => {
+  const { rows } = await pool.query(
+    `SELECT id, prev_hash, hash,
+            encode(digest(
+              prev_hash || '|' || action || '|' ||
+              COALESCE(user_id::text, '') || '|' ||
+              COALESCE(details::text, '') || '|' ||
+              to_char(created_at, 'YYYY-MM-DD"T"HH24:MI:SS.USOF'),
+              'sha256'
+            ), 'hex') AS expected
+     FROM audit_logs ORDER BY id`
+  );
+  let valid = true;
+  let brokenAtId: number | null = null;
+  let expectedPrev = 'GENESIS';
+  for (const r of rows as { id: number; prev_hash: string; hash: string; expected: string }[]) {
+    if (r.hash !== r.expected || r.prev_hash !== expectedPrev) {
+      valid = false;
+      brokenAtId = Number(r.id);
+      break;
+    }
+    expectedPrev = r.hash;
+  }
+  await addAudit('admin.audit.verified', {
+    userId: req.user!.id,
+    ip: req.ip,
+    details: { valid, total: rows.length },
+  });
+  res.json({
+    ok: true,
+    valid,
+    total: rows.length,
+    brokenAtId: valid ? null : brokenAtId,
+    lastHash: valid && rows.length > 0 ? expectedPrev : undefined,
+  });
+});
+
 export default router;

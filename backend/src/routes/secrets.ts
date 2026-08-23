@@ -21,6 +21,10 @@ interface SecretRow {
   updated_at: Date;
 }
 
+function isRotationDue(due: Date | null): boolean {
+  return !!due && new Date(due) < new Date();
+}
+
 function secretView(s: SecretRow) {
   return {
     id: s.id,
@@ -135,8 +139,13 @@ router.get('/:id', async (req, res) => {
     res.status(404).json({ error: 'secret_not_found' });
     return;
   }
+  const secret = rows[0] as SecretRow;
+  if (isRotationDue(secret.rotation_due_at)) {
+    res.status(423).json({ error: 'rotation_required', rotationDueAt: secret.rotation_due_at });
+    return;
+  }
   await addAudit('secret.read', { userId: req.user!.id, ip: req.ip, details: { secretId: req.params.id } });
-  res.json({ secret: secretView(rows[0] as SecretRow) });
+  res.json({ secret: secretView(secret) });
 });
 
 router.put('/:id', async (req, res) => {
@@ -201,11 +210,15 @@ router.post('/:id/shares', async (req, res) => {
   const { userId, encryptedBlob } = parsed.data;
 
   const secretRes = await pool.query(
-    'SELECT id FROM secrets WHERE id = $1 AND owner_id = $2 AND is_honeypot = false',
+    'SELECT id, rotation_due_at FROM secrets WHERE id = $1 AND owner_id = $2 AND is_honeypot = false',
     [req.params.id, req.user!.id]
   );
   if (secretRes.rows.length === 0) {
     res.status(404).json({ error: 'secret_not_found' });
+    return;
+  }
+  if (isRotationDue((secretRes.rows[0] as { rotation_due_at: Date | null }).rotation_due_at)) {
+    res.status(423).json({ error: 'rotation_required' });
     return;
   }
 

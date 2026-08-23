@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { api } from './lib/api';
+import { api, SESSION_EXPIRED_EVENT } from './lib/api';
 import { clearKeys } from './lib/keyring';
 import type { AuthConfig, User } from './types';
 import GuestView from './components/GuestView';
@@ -32,6 +32,16 @@ export default function App() {
         setStatus('guest');
       }
     })();
+  }, []);
+
+  useEffect(() => {
+    function handleSessionExpired() {
+      clearKeys();
+      setUser(null);
+      setStatus('guest');
+    }
+    window.addEventListener(SESSION_EXPIRED_EVENT, handleSessionExpired);
+    return () => window.removeEventListener(SESSION_EXPIRED_EVENT, handleSessionExpired);
   }, []);
 
   async function handleLogout() {

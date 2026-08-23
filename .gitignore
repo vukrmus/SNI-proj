@@ -7,6 +7,7 @@ build/
 
 # Environment / secrets
 .env
+.env.example
 *.local
 
 # Logs

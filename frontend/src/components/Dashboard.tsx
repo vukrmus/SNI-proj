@@ -43,6 +43,7 @@ export default function Dashboard({ user, onLogout }: Props) {
 
   const [selected, setSelected] = useState<Item | null>(null);
   const [plain, setPlain] = useState<{ name: string; value: string } | null>(null);
+  const [locked, setLocked] = useState<{ id: string; name: string } | null>(null);
 
   const [sharedSelected, setSharedSelected] = useState<SharedItem | null>(null);
   const [sharedPlain, setSharedPlain] = useState<{ name: string; value: string } | null>(null);
@@ -116,7 +117,14 @@ export default function Dashboard({ user, onLogout }: Props) {
       setShareOpen(false);
       await loadShares(item.id);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      const e = err as Error & { status?: number };
+      if (e.status === 423) {
+        setLocked({ id: item.id, name: item.plainName });
+        setName(item.plainName);
+        setValue('');
+        return;
+      }
+      setError(e.message ?? String(err));
     } finally {
       setBusy(false);
     }
@@ -275,6 +283,32 @@ export default function Dashboard({ user, onLogout }: Props) {
     }
   }
 
+  async function handleRotateLocked(e: React.FormEvent) {
+    e.preventDefault();
+    if (!masterKey || !locked) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const [encName, encBlob] = await Promise.all([
+        encryptString(masterKey, name),
+        encryptJson(masterKey, { name, value }),
+      ]);
+      await api<{ secret: Secret }>(`/secrets/${locked.id}`, {
+        method: 'PUT',
+        body: JSON.stringify({ name: encName, encryptedBlob: encBlob }),
+      });
+      setLocked(null);
+      setName('');
+      setValue('');
+      setView('list');
+      await refresh();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function handleDelete() {
     if (!masterKey || !selected) return;
     if (!window.confirm(`Delete "${plain?.name}"? This cannot be undone.`)) return;
@@ -304,7 +338,7 @@ export default function Dashboard({ user, onLogout }: Props) {
 
       {error && <p style={{ color: 'red' }}>Error: {error}</p>}
 
-      {view === 'list' && !selected && !sharedSelected && (
+      {view === 'list' && !selected && !sharedSelected && !locked && (
         <>
           <p style={{ display: 'flex', gap: '0.5rem' }}>
             <button onClick={() => setView('new')}>New secret</button>
@@ -369,6 +403,34 @@ export default function Dashboard({ user, onLogout }: Props) {
             {busy ? 'Saving…' : 'Create'}
           </button>{' '}
           <button type="button" onClick={() => setView('list')} disabled={busy}>
+            Cancel
+          </button>
+        </form>
+      )}
+
+      {locked && (
+        <form onSubmit={handleRotateLocked}>
+          <h2>Secret locked: {locked.name}</h2>
+          <p style={{ color: 'darkorange' }}>
+            <strong>Rotation is overdue.</strong> The stored value cannot be read until you rotate it. Enter a new
+            value below; it will be re-encrypted and the rotation deadline reset.
+          </p>
+          <p>
+            <label>
+              Name
+              <input value={name} onChange={(e) => setName(e.target.value)} required style={{ width: '100%' }} />
+            </label>
+          </p>
+          <p>
+            <label>
+              New value
+              <textarea value={value} onChange={(e) => setValue(e.target.value)} required style={{ width: '100%', minHeight: 80 }} />
+            </label>
+          </p>
+          <button type="submit" disabled={busy}>
+            {busy ? 'Rotating…' : 'Rotate now'}
+          </button>{' '}
+          <button type="button" onClick={() => setLocked(null)} disabled={busy}>
             Cancel
           </button>
         </form>

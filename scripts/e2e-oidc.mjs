@@ -1,3 +1,4 @@
+import { execFileSync } from 'node:child_process';
 import { VaultClient } from './lib/client.mjs';
 
 const KC = 'http://localhost:8081';
@@ -5,6 +6,7 @@ const GATEWAY = 'http://localhost:8080/api';
 const APP = 'http://localhost:5173';
 const OIDC_USER = 'oidc-demo';
 const OIDC_PASS = 'OidcDemo123!';
+const LOCAL_OIDC_USERNAME = 'oidc.oidc-demo';
 
 let passed = 0;
 let failed = 0;
@@ -15,6 +17,19 @@ function check(name, cond, extra = '') {
   } else {
     failed++;
     console.log(`  FAIL ${name}${extra ? ' :: ' + extra : ''}`);
+  }
+}
+
+function psql(sql) {
+  try {
+    return execFileSync(
+      'docker',
+      ['compose', 'exec', '-T', 'postgres', 'psql', '-U', 'vault', '-d', 'vault', '-tA', '-c', sql],
+      { encoding: 'utf8' }
+    );
+  } catch (err) {
+    console.error('psql failed:', err.message);
+    return '';
   }
 }
 
@@ -125,7 +140,8 @@ async function oidcLogin(jar) {
 
 console.log(`\n[0] pre-register a normal admin (so the OIDC user is a developer)`);
 const admin = new VaultClient(GATEWAY);
-const ra = await admin.register(`adm_${Date.now().toString(36)}`, 'AdminMasterPw!123');
+const adminName = `adm_${Date.now().toString(36)}`;
+const ra = await admin.register(adminName, 'AdminMasterPw!123');
 check('admin registered', ra.status === 201 && ra.json.user.role === 'admin');
 
 console.log(`\n[1] OIDC login flow (Keycloak form simulation)`);
@@ -177,6 +193,90 @@ check('re-login completes', second.error === null, second.error ?? '');
 const me3 = await fetch(`${GATEWAY}/auth/me`, { headers: { Cookie: jarHeader(jar2) } });
 const me3Json = await me3.json();
 check('same user id on re-login', me3Json.user?.id === meJson.user.id);
+
+async function captureOwnCallbackUrl(jar) {
+  const init = await raw('GET', `${GATEWAY}/auth/oidc/login`, jar);
+  if (init.status !== 302) throw new Error(`init status ${init.status}`);
+  const authorize = resolve(KC, init.location);
+
+  let res = await raw('GET', authorize, jar);
+  let loginUrl = resolve(authorize, res.location);
+  let html = res.text;
+  if (loginUrl) {
+    const page = await raw('GET', loginUrl, jar);
+    loginUrl = page.location ? resolve(loginUrl, page.location) : loginUrl;
+    html = page.text;
+    if (loginUrl && page.location) {
+      const page2 = await raw('GET', loginUrl, jar);
+      html = page2.text;
+    }
+  }
+
+  const { action, inputs } = extractForm(html);
+  const actionUrl = resolve(KC, action);
+  const form = new URLSearchParams();
+  for (const [k, v] of Object.entries(inputs)) form.set(k, v);
+  form.set('username', OIDC_USER);
+  form.set('password', OIDC_PASS);
+
+  res = await raw('POST', actionUrl, jar, {
+    body: form.toString(),
+    contentType: 'application/x-www-form-urlencoded',
+  });
+
+  let target = resolve(actionUrl, res.location);
+  let depth = 0;
+  while (res.location && !target.startsWith(APP) && depth < 6) {
+    res = await raw('GET', target, jar);
+    target = resolve(target, res.location);
+    depth++;
+  }
+  return target;
+}
+
+console.log(`\n[8] login CSRF: attacker's callback link fails in victim's browser`);
+{
+  const attackerJar = makeJar();
+  const cbUrl = await captureOwnCallbackUrl(attackerJar);
+  check(
+    'attacker captured own unconsumed callback url',
+    !!cbUrl && cbUrl.includes('/api/auth/oidc/callback') && cbUrl.includes('code='),
+    cbUrl ?? 'none'
+  );
+  check('attacker browser holds oidc_state cookie', attackerJar.has('oidc_state'));
+
+  const victimJar = makeJar();
+  const stolen = await raw('GET', cbUrl, victimJar);
+  let stolenBody = {};
+  try {
+    stolenBody = JSON.parse(stolen.text ?? '{}');
+  } catch {
+    void 0;
+  }
+  check(
+    "stolen link in victim's browser -> 400 invalid_state",
+    stolen.status === 400 && stolenBody.error === 'invalid_state',
+    `${stolen.status} ${stolen.text?.slice(0, 80)}`
+  );
+
+  const legit = await raw('GET', cbUrl, attackerJar);
+  check(
+    'same link in legit browser -> 302 success',
+    legit.status === 302 && (legit.location ?? '').includes('oidc=success'),
+    `${legit.status} ${(legit.location ?? '').slice(0, 80)}`
+  );
+}
+
+console.log(`\n[8] cleanup: remove test-created accounts so none are left behind`);
+psql(
+  `UPDATE policies SET updated_by = NULL WHERE updated_by IN
+   (SELECT id FROM users WHERE username IN ('${adminName}', '${LOCAL_OIDC_USERNAME}'));`
+);
+psql(`DELETE FROM users WHERE username IN ('${adminName}', '${LOCAL_OIDC_USERNAME}');`);
+const remaining = psql(
+  `SELECT count(*) FROM users WHERE username IN ('${adminName}', '${LOCAL_OIDC_USERNAME}');`
+).trim();
+check('no live test accounts remain', remaining === '0', `count=${remaining}`);
 
 console.log(`\nResult: ${passed} passed, ${failed} failed`);
 process.exit(failed === 0 ? 0 : 1);
